@@ -39,7 +39,9 @@ export const generateAirPlayProfile = (): DeviceProfile => ({
       MaxAudioChannels: "8",
     },
   ],
-  // Burned-in or side-loaded subtitles are not offered: the phone cannot attach a track to an
-  // AVPlayer, and a burn-in would transcode a stream that is otherwise a copy.
-  SubtitleProfiles: [],
+  // External sidecars become WebVTT renditions in the manifest (`SubtitleDeliveryMethod.Hls`),
+  // which is the only shape an AVPlayer renders on a route: the phone cannot attach a track to
+  // an AVPlayer, and a host-drawn overlay is not composited into external playback at all. A
+  // burn-in would transcode a stream that is otherwise a copy, so it is not offered.
+  SubtitleProfiles: [{ Format: "vtt", Method: "Hls" }],
 });
