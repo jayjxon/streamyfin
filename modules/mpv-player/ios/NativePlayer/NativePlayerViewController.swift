@@ -17,7 +17,9 @@ import CoreMedia
 /// which single layer the focus engine may see at any moment — SwiftUI
 /// handles focus WITHIN a layer, UIKit decides between layers.
 final class NativePlayerViewController: UIViewController {
-	private let engine: ChromeEngine
+	/// The engine the chrome talks to. It changes under the chrome twice in a session: to the
+	/// AVPlayer that takes the picture to an AirPlay route, and back to the local engine.
+	private(set) var engine: ChromeEngine
 	/// The screen of a local engine; nil for one without, which shows no video layer.
 	private var rendering: RenderingEngine? { engine as? RenderingEngine }
 	private let viewModel: PlayerViewModel
@@ -323,6 +325,20 @@ final class NativePlayerViewController: UIViewController {
 		}
 		CATransaction.commit()
 		viewModel.applySubtitleScale()
+	}
+
+	/// The session swapped the engine: the AirPlay hand-off and the return from it. A local engine's
+	/// layer is attached where `viewDidLoad` attaches it; an engine that plays elsewhere leaves the
+	/// container black, as it was before the first one.
+	func replaceEngine(_ next: ChromeEngine) {
+		guard !(engine === next) else { return }
+		rendering?.displayLayer.removeFromSuperlayer()
+		engine = next
+		guard let rendering else { return }
+		rendering.displayLayer.frame = zoomAwareLayerFrame()
+		rendering.displayLayer.contentsScale = SceneGeometry.displayScale(for: view)
+		videoContainerView.layer.addSublayer(rendering.displayLayer)
+		rendering.syncSubtitleLayerFrame()
 	}
 
 	/// tvOS zoom-to-fill: AVSampleBufferDisplayLayer.videoGravity has a

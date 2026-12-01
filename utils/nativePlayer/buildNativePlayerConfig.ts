@@ -646,6 +646,9 @@ export async function buildNativePlayerConfig(params: {
     stream: {
       url: stream.url,
       headers,
+      // A download plays from the phone's disk: there is no server to negotiate an AirPlay
+      // stream with, so the route can only be offered the file as it is.
+      negotiableStream: !offline,
       externalSubtitles:
         externalSubs && externalSubs.length > 0 ? externalSubs : undefined,
       startPositionSec: ticksToSeconds(startTicks),

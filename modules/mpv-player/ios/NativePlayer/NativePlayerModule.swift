@@ -47,7 +47,8 @@ public class NativePlayerModule: Module {
 			"onNextEpisodeRequested", "onPreviousEpisodeRequested",
 			"onEpisodeSelected", "onPlaybackEnded", "onDismiss",
 			"onSubtitleSearchRequested", "onSubtitleDownloadRequested",
-			"onMuteStateChanged", "onSyncPlayAction", "onCastHandOffRequested"
+			"onMuteStateChanged", "onSyncPlayAction", "onCastHandOffRequested",
+			"onAirPlayStreamRequested"
 		)
 
 		// MARK: - Lifecycle
@@ -104,6 +105,14 @@ public class NativePlayerModule: Module {
 			session.load(config: config)
 			promise.resolve()
 		}.runOnQueue(.main)
+
+		// AirPlay is iOS only: the session's hand-off and its route follower do not exist on tvOS.
+		#if os(iOS) && !targetEnvironment(macCatalyst)
+		AsyncFunction("startAirPlay") { (stream: StartAirPlayRecord, promise: Promise) in
+			self.session?.startAirPlay(stream)
+			promise.resolve()
+		}.runOnQueue(.main)
+		#endif
 
 		AsyncFunction("dismiss") { (promise: Promise) in
 			guard let session = self.session else {

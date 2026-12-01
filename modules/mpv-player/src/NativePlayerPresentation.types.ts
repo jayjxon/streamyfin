@@ -23,6 +23,11 @@ export type NativePlayerStreamConfig = {
   initialSubtitleMpvId?: number;
   initialAudioMpvId?: number;
   playMethod?: NativePlayerPlayMethod;
+  /**
+   * False for an offline download: there is no server to negotiate an AirPlay stream with, so
+   * a route can only be offered the file as it is.
+   */
+  negotiableStream?: boolean;
   transcodeReasons?: string[];
   cacheConfig?: {
     enabled?: "auto" | "yes" | "no";
@@ -442,6 +447,16 @@ export type NativePlayerDismissPayload = {
 };
 
 export type NativePlayerEvents = {
+  /**
+   * An AirPlay route asked for a stream: the phone is playing, and the route needs its own
+   * negotiation (utils/nativePlayer/airPlayStream.ts). Answer with startAirPlayStream; an
+   * unanswered request leaves the phone playing, which is where it was.
+   */
+  onAirPlayStreamRequested: (payload: {
+    requestId: number;
+    positionSec: number;
+    autoplay: boolean;
+  }) => void;
   onSyncPlayAction: (payload: NativePlayerSyncPlayAction) => void;
   /**
    * `muted` is the combined device-volume + player mute at load time, and

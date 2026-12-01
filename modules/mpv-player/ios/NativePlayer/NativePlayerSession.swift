@@ -21,10 +21,23 @@ internal final class NoPresenterException: Exception, @unchecked Sendable {
 /// controller and the view model, and funnels every dismissal path through a
 /// single teardown ordering (see dismiss(reason:completion:)).
 final class NativePlayerSession {
-	let engine: ChromeEngine
+	private(set) var engine: ChromeEngine
 	/// The screen of a local engine; nil for one without, whose surface paths do not run.
 	private var rendering: RenderingEngine? { engine as? RenderingEngine }
 	let viewModel = PlayerViewModel()
+	/// The engine the session was built with: the one the picture comes back to. Nil when that
+	/// engine has no screen, where no hand-off starts.
+	private let localEngine: ChromeEngine?
+	/// The config the player was last given: the AirPlay hand-off and the return load from it.
+	private var currentConfig: PlayerPresentConfigRecord?
+	#if os(iOS) && !targetEnvironment(macCatalyst)
+	/// The route the picture is on, while a hand-off is in flight or has committed.
+	private var airPlay: AirPlayEngine?
+	private let airPlayFollower = AirPlayFollower()
+	/// The stream request this player last sent JS for a route. A request answers a route that
+	/// was picked meanwhile, so its id, not its arrival, says whether it still belongs here.
+	private var airPlayRequest = 0
+	#endif
 
 	private var viewController: NativePlayerViewController?
 	private let emit: (String, [String: Any]) -> Void
@@ -40,6 +53,7 @@ final class NativePlayerSession {
 		presenterProvider: @escaping () -> UIViewController? = { nil }
 	) {
 		self.engine = engine
+		self.localEngine = engine is RenderingEngine ? engine : nil
 		self.emit = emit
 		self.onTornDown = onTornDown
 		self.presenterProvider = presenterProvider
@@ -91,6 +105,11 @@ final class NativePlayerSession {
 		// Kick the stream load off immediately so it races the rotation wait
 		// and the presentation fade instead of waiting for them.
 		startStream(config: config)
+		#if os(iOS) && !targetEnvironment(macCatalyst)
+		// After the first stream: a hand-off reads the config this recorded, and a route already
+		// picked before the player opened would otherwise be seen with nothing to load from.
+		if viewModel.capabilities.cast { followAirPlay() }
+		#endif
 
 		presentAfterRotation(
 			vc,
@@ -117,6 +136,145 @@ final class NativePlayerSession {
 				GCKCastContext.sharedInstance().presentDefaultExpandedMediaControls()
 			}
 		}
+	}
+	#endif
+
+	// MARK: - AirPlay
+
+	#if os(iOS) && !targetEnvironment(macCatalyst)
+	/// Watches the app's audio session for the route the sheet's picker leaves the app on. AirPlay is
+	/// not discovered the way a receiver is — no API lists routes — so this sees the route the player
+	/// is on, and the picker stays the only way to choose one.
+	private func followAirPlay() {
+		airPlayFollower.onRoute = { [weak self] route in self?.handOffToAirPlay(route) }
+		airPlayFollower.onRouteLost = { [weak self] in self?.airPlay?.routeLost() }
+		airPlayFollower.start()
+	}
+
+	/// The route is there: the item is loaded into an AVPlayer that allows external playback. Only the
+	/// picture arriving on the route commits the hand-off (AirPlayHandoff), and until then the local
+	/// engine still plays, muted, so a route that carries the audio alone costs a pause in the sound
+	/// and nothing else. A stream that needs request headers is never offered: AVPlayer cannot send
+	/// them, and the route would open a stream the server refuses.
+	private func handOffToAirPlay(_ route: String) {
+		guard !isDismissing, airPlay == nil, !viewModel.isSyncPlayActive,
+			let localEngine, let config = currentConfig,
+			engine === localEngine,
+			// Picture in picture is the phone's own picture: the route takes it away.
+			rendering?.isPictureInPictureActive() != true,
+			// A stream AVPlayer cannot open here may still be transcodeable, so the URL is not
+			// this side's to decide. What is: the source has to be one JS can negotiate with a
+			// server, and an offline download — an empty session — is not.
+			config.stream.negotiableStream
+		else { return }
+		Logger.shared.log("AirPlay hand-off to \(route)", type: "Player")
+		requestAirPlayStream(position: viewModel.position, autoplay: viewModel.isPlaying)
+	}
+
+	/// Asks JS for a stream the route can play, where the phone now is. The answer arrives as
+	/// `startAirPlay` — an AVPlayer opens what the server negotiated for this profile (a direct
+	/// play when the file fits, a transcode when it does not), so nothing here guesses codecs.
+	private func requestAirPlayStream(position: Double, autoplay: Bool) {
+		airPlayRequest += 1
+		emit("onAirPlayStreamRequested", [
+			"requestId": airPlayRequest, "positionSec": position, "autoplay": autoplay,
+		])
+	}
+
+	/// JS answered with a stream: the engine takes the picture over. Another item while a route
+	/// plays loads into the engine that holds it, so a next episode is one swap, not two.
+	func startAirPlay(_ stream: StartAirPlayRecord) {
+		guard !isDismissing, stream.requestId == airPlayRequest,
+			let url = URL(string: stream.url), (stream.headers ?? [:]).isEmpty
+		else { return }
+		let config = VideoLoadConfig(
+			url: url, headers: nil, startPosition: stream.startPositionSec,
+			autoplay: stream.autoplay
+		)
+		if let airPlay {
+			airPlay.loadVideo(config: config, force: true)
+			return
+		}
+		guard let localEngine else { return }
+		let airPlay = AirPlayEngine()
+		airPlay.delegate = viewModel
+		airPlay.onHandOffCommitted = { [weak self] engine in self?.commitAirPlay(engine) }
+		airPlay.onHandOffRefused = { [weak self] engine, _ in self?.abandonAirPlay(engine) }
+		airPlay.onRouteEnded = { [weak self] engine in self?.returnFromAirPlay(engine) }
+		self.airPlay = airPlay
+		viewModel.engine = airPlay
+		viewController?.replaceEngine(airPlay)
+		do {
+			try airPlay.start()
+		} catch {
+			abandonAirPlay(airPlay)
+			return
+		}
+		var metadata: [String: String] = [:]
+		if let title = viewModel.metadata?.title { metadata["title"] = title }
+		if let subtitle = viewModel.metadata?.subtitle { metadata["artist"] = subtitle }
+		if !metadata.isEmpty { airPlay.setNowPlayingMetadata(metadata) }
+		// Only this phone's output is muted: the route is about to carry the sound itself.
+		localEngine.setMute(true)
+		airPlay.loadVideo(config: config, force: true)
+	}
+
+	/// The picture is on the route: the local engine gives the decoder back. `destroy()` keeps the
+	/// instance loadable for the return and leaves the audio session and the remote command targets
+	/// alone — `shutdown()` would take the route down with it.
+	private func commitAirPlay(_ engine: AirPlayEngine) {
+		guard engine === airPlay else { return }
+		localEngine?.pause()
+		localEngine?.destroy()
+	}
+
+	/// The route took the audio alone, or the player could not start on it: the local engine comes
+	/// back exactly where it was, since it never stopped.
+	private func abandonAirPlay(_ engine: AirPlayEngine) {
+		guard engine === airPlay else { return }
+		airPlay = nil
+		engine.onHandOffCommitted = nil
+		engine.onHandOffRefused = nil
+		engine.onRouteEnded = nil
+		engine.destroy()
+		guard let localEngine else { return }
+		viewModel.engine = localEngine
+		viewController?.replaceEngine(localEngine)
+		localEngine.setMute(false)
+		if viewModel.isPlaying { localEngine.play() }
+	}
+
+	/// The route went away: the picture comes back here where the route left it, paused when it was
+	/// paused there.
+	private func returnFromAirPlay(_ engine: AirPlayEngine) {
+		guard engine === airPlay, let config = currentConfig else { return }
+		let position = engine.getCurrentPosition()
+		let wasPlaying = !engine.isPaused()
+		airPlay = nil
+		engine.onHandOffCommitted = nil
+		engine.onHandOffRefused = nil
+		engine.onRouteEnded = nil
+		engine.destroy()
+		guard let localEngine else { return }
+		viewModel.engine = localEngine
+		viewController?.replaceEngine(localEngine)
+		localEngine.setMute(false)
+		startStream(
+			config: config, force: true, startPositionOverride: position,
+			autoplayOverride: wasPlaying
+		)
+	}
+
+	/// The player goes: the route's player lets go of the item, and the local engine a commit left
+	/// idle is shut down with the session.
+	private func stopAirPlay() {
+		// A request on its way is no longer this player's: the answer is dropped.
+		airPlayRequest += 1
+		airPlayFollower.stop()
+		guard let airPlay else { return }
+		self.airPlay = nil
+		airPlay.destroy()
+		if let localEngine, !(engine === localEngine) { localEngine.shutdown() }
 	}
 	#endif
 
@@ -185,15 +343,36 @@ final class NativePlayerSession {
 	func load(config: PlayerPresentConfigRecord) {
 		viewModel.prepareForReload()
 		viewModel.apply(config: config)
+		currentConfig = config
 		#if os(iOS) && !targetEnvironment(macCatalyst)
+		if airPlay != nil {
+			// The route holds the picture: the new item goes there too, and the phone keeps out
+			// of the decoding. Loading it here would give the AVPlayer a stream negotiated for
+			// mpv, and the item would fail on the route.
+			requestAirPlayStream(
+				position: config.stream.startPositionSec ?? 0, autoplay: config.stream.autoplay
+			)
+			return
+		}
 		// A stream that brings the Cast button needs its sheet: a player presented with a downloaded file had none.
-		if viewModel.capabilities.cast && viewModel.onOutputSheetRequested == nil { followCast() }
+		if viewModel.capabilities.cast && viewModel.onOutputSheetRequested == nil {
+			followCast()
+			followAirPlay()
+		}
 		#endif
 		startStream(config: config, force: true)
 	}
 
-	private func startStream(config: PlayerPresentConfigRecord, force: Bool = false) {
-		guard let loadConfig = config.stream.toVideoLoadConfig() else { return }
+	private func startStream(
+		config: PlayerPresentConfigRecord, force: Bool = false,
+		startPositionOverride: Double? = nil, autoplayOverride: Bool? = nil
+	) {
+		currentConfig = config
+		guard var loadConfig = config.stream.toVideoLoadConfig() else { return }
+		// The return from an AirPlay route loads the same item where the route left it, and paused
+		// when it was paused there.
+		if let startPositionOverride { loadConfig.startPosition = startPositionOverride }
+		if let autoplayOverride { loadConfig.autoplay = autoplayOverride }
 		engine.loadVideo(config: loadConfig, force: force)
 		rendering?.setPictureInPictureAutoStartEnabled(config.ui.allowPip)
 		engine.setSkipIntervals(forward: viewModel.seekForwardSec, backward: viewModel.seekBackwardSec)
@@ -282,13 +461,17 @@ final class NativePlayerSession {
 		#if os(iOS) && !targetEnvironment(macCatalyst)
 		// The player's dismissal takes the sheet it opened down too, without telling the sheet.
 		OutputPickerPresenter.shared.releasePlayerSheet()
+		stopAirPlay()
 		#endif
 		rendering?.setPictureInPictureAutoStartEnabled(false)
 		if rendering?.isPictureInPictureActive() == true {
 			rendering?.stopPictureInPicture()
 		}
 
-		let duration = engine.getDuration()
+		// The engine's own duration reads 0 on a route whose item has not loaded yet, and the
+		// view model has kept the value every tick carried: a dismissal during the hand-off's
+		// window must not report a zero-length playback.
+		let duration = viewModel.duration > 0 ? viewModel.duration : engine.getDuration()
 		// Read the position off the view model, not the engine: the engine's
 		// cache starts at 0 and only fills on mpv's first time-pos callback, so
 		// an exit before that reports 0 and loses the resume point — the
@@ -341,6 +524,7 @@ final class NativePlayerSession {
 		viewModel.willTeardown()
 		#if os(iOS) && !targetEnvironment(macCatalyst)
 		OutputPickerPresenter.shared.releasePlayerSheet()
+		stopAirPlay()
 		#endif
 		let presenter = viewController?.presentingViewController
 		presenter?.dismiss(animated: false)

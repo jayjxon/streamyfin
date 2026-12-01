@@ -20,8 +20,17 @@ import type {
   NativePlayerTrickplay,
 } from "./NativePlayerPresentation.types";
 
+/** What JS answers an AirPlay route's stream request with. */
+export interface StartAirPlayStream {
+  requestId: number;
+  url: string;
+  startPositionSec: number;
+  autoplay: boolean;
+}
+
 declare class NativePlayerModuleType extends NativeModule<NativePlayerEvents> {
   presentPlayer(config: NativePlayerConfig): Promise<void>;
+  startAirPlay(stream: StartAirPlayStream): Promise<void>;
   load(config: NativePlayerConfig): Promise<void>;
   dismiss(): Promise<void>;
   isPresented(): boolean;
@@ -107,6 +116,17 @@ export const presentNativePlayer = (
 };
 
 /** In-place stream swap while presented (re-negotiation / episode change). */
+/**
+ * Answers a route's stream request: the AirPlay engine loads this URL where the phone is and
+ * takes the picture over. A stale answer (a route picked since) is dropped by the module.
+ */
+export const startAirPlayStream = (
+  stream: StartAirPlayStream,
+): Promise<void> => {
+  if (!NativePlayerNativeModule) return Promise.resolve();
+  return NativePlayerNativeModule.startAirPlay(stream);
+};
+
 export const loadNativePlayerStream = (
   config: NativePlayerConfig,
 ): Promise<void> => {

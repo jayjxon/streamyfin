@@ -77,6 +77,7 @@ import {
   nativePlayerShowNotice,
   nativePlayerToggleMute,
   presentNativePlayer,
+  startAirPlayStream,
   updateNativePlayerEpisodeList,
   updateNativePlayerNextEpisode,
   updateNativePlayerSegments,
@@ -147,6 +148,7 @@ import {
   type SubtitleSelectablePlayer,
 } from "@/utils/jellyfin/subtitleUtils";
 import { logAndCaptureError, writeErrorLog, writeToLog } from "@/utils/log";
+import { resolveAirPlayStream } from "@/utils/nativePlayer/airPlayStream";
 import { applyLoadEvent } from "@/utils/nativePlayer/applyLoadEvent";
 import { applyProgressTick } from "@/utils/nativePlayer/applyProgressTick";
 import {
@@ -2835,8 +2837,47 @@ const NativePlayerProviderInner: React.FC<{
       }),
       // The output sheet handed the video off: the receiver gets the item where the player paused, then the player
       // closes and the receiver's controls open, or it says why and plays on.
-      addNativePlayerListener(
-        "onCastHandOffRequested",
+              // An AirPlay route asked for its own stream. The route's player is an AVPlayer, so the
+        // stream is negotiated for it rather than reused: the server direct-plays what an
+        // AVPlayer can open and transcodes the rest, and the route starts where the phone is.
+        // The answer goes back through startAirPlay; an unanswered request leaves the phone
+        // playing exactly where it was.
+        addNativePlayerListener(
+          "onAirPlayStreamRequested",
+          ({ requestId, positionSec, autoplay }) => {
+            const session = sessionRef.current;
+            const currentApi = apiRef.current;
+            const userId = userRef.current?.Id;
+            if (!session || !currentApi || !userId) return;
+            void resolveAirPlayStream({
+              api: currentApi,
+              item: session.item,
+              userId,
+              positionSec,
+              autoplay,
+              audioStreamIndex: session.currentAudioIndex,
+              subtitleStreamIndex: session.currentSubtitleIndex,
+              // The version the user picked, when the stream seed carries it.
+              mediaSourceId: (
+                session.stream as { mediaSource?: { Id?: string } }
+              ).mediaSource?.Id,
+            })
+              .then((stream) => {
+                // Another item, or the player closed, since the request: the route gets nothing.
+                if (!stream || sessionRef.current !== session) return;
+                return startAirPlayStream({ requestId, ...stream });
+              })
+              .catch((error) => {
+                // A negotiation the server refuses is an outcome, not a defect: the phone plays on.
+                logAndCaptureError(
+                  "The AirPlay stream could not be negotiated",
+                  error,
+                );
+              });
+          },
+        );
+        addNativePlayerListener(
+          "onCastHandOffRequested",
         ({ positionSec, itemId, wasPlaying = true }) => {
           const session = sessionRef.current;
           const currentApi = apiRef.current;

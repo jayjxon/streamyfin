@@ -22,11 +22,27 @@ struct StreamConfigRecord: Record {
 	@Field var initialSubtitleMpvId: Int?
 	@Field var initialAudioMpvId: Int?
 	@Field var playMethod: String?     // "DirectPlay" | "DirectStream" | "Transcode"
+	/// False for an offline download: there is no server to negotiate an AirPlay stream with,
+	/// so the route can only take the file as it is.
+	@Field var negotiableStream: Bool = true
 	@Field var transcodeReasons: [String] = []
 	@Field var cacheConfig: CacheConfigRecord?
 	/// Source video dimensions (for zoom-to-fill subtitle compensation).
 	@Field var videoWidth: Int?
 	@Field var videoHeight: Int?
+}
+
+/// A stream JS negotiated for an AirPlay route: the answer to `onAirPlayStreamRequested`.
+struct StartAirPlayRecord: Record {
+	/// The request this answers: a route picked since then makes the answer stale.
+	@Field var requestId: Int = 0
+	@Field var url: String = ""
+	/// Where the route starts, in seconds; nil for the beginning.
+	@Field var startPositionSec: Double?
+	/// False when the phone was paused: the route takes the picture and stays paused.
+	@Field var autoplay: Bool = true
+	/// A source the server wants request headers for cannot be played on a route.
+	@Field var headers: [String: String]?
 }
 
 struct MetadataRecord: Record {
