@@ -128,6 +128,62 @@ leaving it. `AVRoutePickerView` in the sheet stays the only way to pick a route.
 - **The RN-embedded player** (`MpvPlayerView`) has its own engine and no native chrome, so it
   gets no hand-off. Same scope as the Cast work.
 
+## Sidecars, Live TV and downloads
+
+Researched against Jellyfin's subtitle and live-stream code and against AVFoundation's behaviour.
+One of the three fits the profile as it stands, one needs a handshake the player does not have,
+and one cannot work at all.
+
+### External subtitle sidecars — fits, as HLS renditions
+
+`SubtitleDeliveryMethod` has an `Hls` member: serve the subtitles as a separate HLS stream.
+`DynamicHlsHelper` adds a `SUBTITLES=subs` group with one `EXT-X-MEDIA` entry per text stream when
+the delivery method is `Hls` (`EnableSubtitlesInManifest` also turns it on), and AVFoundation
+exposes those entries as a legible `AVMediaSelectionGroup` — the one shape that travels with
+external playback, so the rendition is selected and drawn on the Apple TV rather than on the
+phone. A host-drawn overlay cannot: the AirPlay and PiP paths composite only the AVPlayer's own
+output (AetherEngine renders every text track as an HLS rendition for exactly this reason).
+
+The AirPlay profile therefore advertises `SubtitleProfiles: [{ Format: vtt, Method: Hls }]`, and
+`resolveAirPlayStream` forwards the chosen `subtitleStreamIndex`. Sidecars (SRT, ASS, VTT) are
+extracted and converted to WebVTT server-side; the phone attaches nothing.
+
+Two limits, both real. Image subtitles — PGS, VobSub — can only be burned in (`Method: Encode`),
+which transcodes a stream that is otherwise a copy and cannot be toggled once it starts, so a
+bitmap track is not offered on a route at all. And Jellyfin's `X-TIMESTAMP-MAP` assumes TS PTS:
+with fMP4 segments every HLS subtitle renders about ten seconds late (jellyfin#16647), which the
+profile avoids by transcoding into `ts` rather than by a client workaround.
+
+### Live TV — needs a session handshake the player does not have
+
+Live channels open with `POST /LiveStreams/Open` (auto-open), which claims a tuner and answers a
+`live.m3u8`, and are released with `POST /LiveStreams/Close?LiveStreamId=`, or with
+`DELETE /Videos/ActiveEncodings` to stop an encoding outright. An AVPlayer plays that
+`live.m3u8`, and the Apple TV fetches it from the server like any other HLS stream, so the
+hand-off itself is sound; the profile's `hls` direct-play entry and its `ts` transcode container
+both fit a live stream.
+
+What does not fit: the route's negotiation is a second stream the phone opens, and nothing tells
+JS when the route ends — the hand-off ends natively, when external playback is lost or the local
+engine takes over. A live stream opened for the route would leak its tuner until the server times
+it out, and the native side cannot close it, because the API call is JS's. So
+`resolveAirPlayStream` passes `autoOpenLiveStream: false` and a live channel yields no source:
+the route keeps the audio, which is where it started. Implementing it means carrying the route's
+own `liveStreamId` back through `startAirPlay`, closing it from the provider when the engine
+reports the hand-off ended, and reopening one on the return.
+
+### Offline downloads — cannot work
+
+AirPlay video is not the phone sending frames: the receiver fetches the URL itself. A file on the
+phone's disk has no URL a television can fetch, and AVFoundation refuses the hand-off outright —
+`externalPlaybackNotSupportedForAsset` (`-11870`). A downloaded HLS playlist cannot be played
+from the filesystem either: HLS does not read from the local filesystem at all (Apple's Media
+Engineer, forum 69357). The shapes that would work are an HTTP server on the phone exposing the
+file to the LAN, or a download-and-upload pipeline, and neither belongs here.
+
+`negotiableStream: false` therefore keeps a route off a download, and the sound still follows it.
+That is a fail by design, not a gap to close later.
+
 ## Tests
 
 - `tests/native/AirPlayHandoffTests.swift` + `scripts/ios/test-airplay.sh`, picked up by
