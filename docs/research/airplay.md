@@ -190,6 +190,66 @@ That is a fail by design, not a gap to close later.
   `run-native-checks.sh`'s glob and therefore by `native-tests.yml` (`macos-26`).
 - No JS test: no JS changed.
 
+## If the JS player goes (PR #2486)
+
+`#2486` removes `app/(auth)/player/direct-player.tsx`, `components/video-player`,
+`utils/directPlayer` and the `exoplayer-player` module, leaving the native player as the only
+one. It does **not** move stream negotiation to native: `buildNativePlayerConfig` still calls
+`getStreamUrl()`, the provider still owns the negotiation (`buildNativePlayerConfig`,
+`presentNativePlayer`, `replaceStream`, `releaseLiveStream`), and it is now session-shaped
+(`session.stream.mediaSource.LiveStreamId`, `session.item`, `session.offline`). So the AirPlay
+seam moves, but it does not have to be rewritten in Swift.
+
+Two things in its tree matter more than the path list. It predates the cast stack, so every
+`Cast/` file and the engine protocol split (`PlayerEngineProtocols.swift`,
+`ChromeCapabilities.swift`, `NativeEngineKind.swift`) appear as deletions: the ViewController
+holds a bare `private let engine: MPVPlayerEngine`. And it adds `StreamConfigRecord.isLive`, which
+is the piece our Live TV hand-off was missing.
+
+### Order
+
+Rebase our commits onto #2486's head (or onto develop once it lands); never merge it into ours.
+Whichever lands first, the other re-resolves, and ours is the cheap side: 3 commits over 2 files.
+
+### Resolution map
+
+| path | resolution |
+| --- | --- |
+| `ios/Cast/**`, `ChromeCapabilities.swift`, `NativeEngineKind.swift`, `PresentRefusal.swift`, `Views/CastGlyph.swift` | ours, wholesale: #2486 deletes them only because it predates them |
+| `ios/PlayerEngineProtocols.swift` | ours, untouched |
+| `NativePlayerViewController.swift` | take #2486's body, then put back `engine: ChromeEngine` `private(set)` and `replaceEngine`; its `engine.displayLayer` calls become `rendering?.displayLayer` where ours already do |
+| `PlayerConfig.swift` | take #2486's, re-add `negotiableStream` and `StartAirPlayRecord`; `isLive` already exists there |
+| `NativePlayerModule.swift` | take #2486's plain `Events(`/`AsyncFunction(` pattern, re-add `onAirPlayStreamRequested` and `startAirPlay` beside `load`/`dismiss` |
+| `NativePlayerSession.swift` | take #2486's, re-apply the engine var, the AirPlay block, the `load` branch and the teardown `stopAirPlay()` |
+| `providers/NativePlayerProvider.tsx` | take #2486's 1,089-line rewrite, re-add the listener next to `replaceStream`, not at the old line |
+| `utils/nativePlayer/buildNativePlayerConfig.ts` | take #2486's, keep `negotiableStream: !offline`; its imports changed (`utils/bitrate` gone, `BITRATES` from `BitrateSelector`) |
+| `utils/profiles/airPlay.ts`, `airPlayStream.ts`, `tests/native/AirPlayHandoffTests.swift`, `scripts/ios/test-airplay.sh` | ours, unchanged |
+
+### The seam, after the move
+
+`negotiateAirPlay(session)` sits beside `replaceStream`, seeded from the same `PlayRequest` the
+session was built from so quality and track choices match, and it never reads or writes
+`session.stream`: the phone is still playing that URL.
+
+-   `autoOpenLiveStream: isLiveTvItem(session.item)` and keep the returned `LiveStreamId` on the
+    session as `airPlayLiveStreamId`.
+-   `releaseLiveStream(session)` closes both ids; a new native `onAirPlayEnded` (the existing
+    stop/return path) closes and clears the AirPlay one. **This is the Live TV handshake**, and it
+    is why Live TV can be offered at all once #2486 lands: until then, `autoOpenLiveStream: false`
+    stays, because nothing would close the tuner.
+-   `isLive` on the stream record lets the native chrome hide the seek bar and the route's
+    confirmation stop pretending a channel has a position.
+
+Subtitles need no change: the profile keeps `Method: Hls`, `buildNativePlayerConfig` still
+forwards `subtitleStreamIndex`, and the `Format: vtt` conversion is server-side.
+
+### What still has to be checked after the rebase
+
+`bash scripts/ios/run-native-checks.sh` (on the xcode-27 runner once develop's #2573 is in) and
+`bun run test:unit`. Neither has run here, and the merge is semantic rather than textual: the
+failure to watch for is `replaceEngine` dropped in a resolution, which leaves an AirPlay route
+with black video and no compile error, since the engine would still be a `ChromeEngine`.
+
 ## What still needs a bench
 
 - Whether `isExternalPlaybackActive` arrives within the 2 s window on a HomePod-and-Apple-TV
